@@ -146,6 +146,14 @@ static void convert_to_maximization_problem(mip::problem_t<i_t, f_t>& op_problem
                           mip::negate<f_t>(),
                           op_problem.handle_ptr->get_stream().get());
   }
+  if (op_problem.hessian_diagonal.size()) {
+    // The quadratic objective term flips sign with the linear one (max f == -min -f).
+    raft::linalg::unaryOp(op_problem.hessian_diagonal.data(),
+                          op_problem.hessian_diagonal.data(),
+                          op_problem.hessian_diagonal.size(),
+                          mip::negate<f_t>(),
+                          op_problem.handle_ptr->get_stream().get());
+  }
   // Negate objective scaling factor and objective offset so that primal / dual stay same sign after
   // negating objective coeffs
   op_problem.presolve_data.objective_scaling_factor =

@@ -8,4 +8,5 @@ ConfigureTest(QP_UNIT_TEST
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/two_variable_test.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/mps_writer_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/lp_parser_solve_test.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/diagonal_qp_pdlp_test.cu
     LABELS numopt)

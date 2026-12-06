@@ -174,6 +174,12 @@ class convergence_information_t {
 
   void compute_reduced_costs_dual_objective_contribution();
 
+  // Diagonal-QP support: adds sign * 1/2 * sum_i h_i x_i^2 to objective[0] (device pointer), where
+  // h is problem_ptr->hessian_diagonal. No-op for LPs. Single climber only.
+  void add_half_quadratic_objective(const rmm::device_uvector<f_t>& primal_solution,
+                                    f_t* objective,
+                                    f_t sign);
+
   // ----- Multi-GPU PDLP sub-steps of compute_convergence_information -----
   // Halo exchange, per-shard primal/residual + partial (owned) primal/dual objective, allreduce and
   // apply scaling+offset.
@@ -235,6 +241,10 @@ class convergence_information_t {
 
   rmm::device_buffer rmm_tmp_buffer_;
   size_t size_of_buffer_;
+
+  // Scratch for add_half_quadratic_objective (stay empty for LPs).
+  rmm::device_buffer quadratic_tmp_buffer_{};
+  rmm::device_buffer quadratic_term_buffer_{};
 
   const rmm::device_scalar<f_t> reusable_device_scalar_value_1_;
   const rmm::device_scalar<f_t> reusable_device_scalar_value_0_;

@@ -803,6 +803,22 @@ void pdlp_initial_scaling_strategy_t<i_t, f_t>::apply_cummulative_scaling_to_pro
     cuda::std::multiplies<f_t>{},
     stream_view_.get());
 
+  // Scale the diagonal Hessian. With x = D x_scaled, 1/2 x^T H x = 1/2 x_scaled^T (D H D) x_scaled,
+  // so h_i becomes h_i * D_i^2.
+  if (op_problem_scaled_.hessian_diagonal.size() != 0) {
+    cuopt_expects(
+      op_problem_scaled_.hessian_diagonal.size() == cummulative_variable_scaling_.size(),
+      error_type_t::ValidationError,
+      "Batch PDLP is not supported for quadratic objectives");
+    cub::DeviceTransform::Transform(
+      cuda::std::make_tuple(op_problem_scaled_.hessian_diagonal.data(),
+                            cummulative_variable_scaling_.data()),
+      op_problem_scaled_.hessian_diagonal.data(),
+      op_problem_scaled_.hessian_diagonal.size(),
+      [] __device__(f_t h, f_t d) -> f_t { return h * d * d; },
+      stream_view_.get());
+  }
+
   using f_t2 = typename type_2<f_t>::type;
   cub::DeviceTransform::Transform(
     cuda::std::make_tuple(op_problem_scaled_.variable_bounds.data(),
@@ -916,6 +932,25 @@ void pdlp_initial_scaling_strategy_t<i_t, f_t>::apply_bound_objective_rescaling_
     op_problem_scaled_.objective_coefficients.size(),
     cuda::std::multiplies<f_t>{},
     stream_view_.get());
+
+  // Diagonal Hessian. Here x_scaled = b * x / D (b = bound factor) and c_scaled = o * D * c
+  // (o = objective factor), so the linear part of the scaled objective is o * b * c^T x. The
+  // quadratic part keeps that same factor, o * b * 1/2 x^T H x, only if h_i (already multiplied by
+  // D_i^2 above) is multiplied by o / b.
+  if (op_problem_scaled_.hessian_diagonal.size() != 0) {
+    cuopt_expects(original_batch_size_ == 1,
+                  error_type_t::ValidationError,
+                  "Batch PDLP is not supported for quadratic objectives");
+    cub::DeviceTransform::Transform(
+      op_problem_scaled_.hessian_diagonal.data(),
+      op_problem_scaled_.hessian_diagonal.data(),
+      op_problem_scaled_.hessian_diagonal.size(),
+      [bound_rescaling     = bound_rescaling_.data(),
+       objective_rescaling = objective_rescaling_.data()] __device__(f_t h) -> f_t {
+        return h * *objective_rescaling / *bound_rescaling;
+      },
+      stream_view_.get());
+  }
 }
 
 template <typename i_t, typename f_t>

@@ -353,6 +353,11 @@ class problem_t {
   std::vector<i_t> Q_offsets;
   std::vector<i_t> Q_indices;
   std::vector<f_t> Q_values;
+  /** Diagonal of the objective Hessian H = Q + Q^T (objective 1/2 x^T H x), one entry per
+   *  variable. Filled only when the quadratic objective is diagonal; empty otherwise (LPs, and
+   *  QPs with off-diagonal terms). Sign follows objective_coefficients, so it is negated with
+   *  them for maximization. Used by PDLP's diagonal-QP path. */
+  rmm::device_uvector<f_t> hessian_diagonal;
 };
 
 }  // namespace mathematical_optimization::mip

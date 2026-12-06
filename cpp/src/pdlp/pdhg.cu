@@ -784,6 +784,25 @@ template <typename i_t, typename f_t>
 void pdhg_solver_t<i_t, f_t>::primal_reflected_major_projection_transform(
   rmm::device_uvector<f_t>& primal_step_size, rmm::device_uvector<f_t>& initial_primal)
 {
+  if (problem_ptr->hessian_diagonal.size() != 0) {
+    // Diagonal QP: exact proximal step with the Hessian diagonal
+    cub::DeviceTransform::Transform(
+      cuda::std::make_tuple(current_saddle_point_state_.get_primal_solution().data(),
+                            initial_primal.data(),
+                            problem_ptr->objective_coefficients.data(),
+                            current_saddle_point_state_.get_current_AtY().data(),
+                            problem_ptr->variable_bounds.data(),
+                            problem_ptr->hessian_diagonal.data()),
+      thrust::make_zip_iterator(potential_next_primal_solution_.data(),
+                                dual_slack_.data(),
+                                reflected_primal_.data(),
+                                current_saddle_point_state_.get_primal_solution().data()),
+      primal_size_h_,
+      primal_reflected_major_projection_qp<f_t>(
+        primal_step_size.data(), d_halpern_weight_.data(), hyper_params_.reflection_coefficient),
+      stream_view_.get());
+    return;
+  }
   cub::DeviceTransform::Transform(
     cuda::std::make_tuple(current_saddle_point_state_.get_primal_solution().data(),
                           initial_primal.data(),
@@ -819,6 +838,23 @@ template <typename i_t, typename f_t>
 void pdhg_solver_t<i_t, f_t>::primal_reflected_projection_transform(
   rmm::device_uvector<f_t>& primal_step_size, rmm::device_uvector<f_t>& initial_primal)
 {
+  if (problem_ptr->hessian_diagonal.size() != 0) {
+    // Diagonal QP: exact proximal step with the Hessian diagonal
+    cub::DeviceTransform::Transform(
+      cuda::std::make_tuple(current_saddle_point_state_.get_primal_solution().data(),
+                            initial_primal.data(),
+                            problem_ptr->objective_coefficients.data(),
+                            current_saddle_point_state_.get_current_AtY().data(),
+                            problem_ptr->variable_bounds.data(),
+                            problem_ptr->hessian_diagonal.data()),
+      thrust::make_zip_iterator(reflected_primal_.data(),
+                                current_saddle_point_state_.get_primal_solution().data()),
+      primal_size_h_,
+      primal_reflected_projection_qp<f_t>(
+        primal_step_size.data(), d_halpern_weight_.data(), hyper_params_.reflection_coefficient),
+      stream_view_.get());
+    return;
+  }
   cub::DeviceTransform::Transform(
     cuda::std::make_tuple(current_saddle_point_state_.get_primal_solution().data(),
                           initial_primal.data(),

@@ -282,6 +282,25 @@ pdlp_solver_t<i_t, f_t>::pdlp_solver_t(mip::problem_t<i_t, f_t>& op_problem,
     best_primal_solution_so_far{pdlp_termination_status_t::TimeLimit, stream_view_},
     inside_mip_{false}
 {
+  if (op_problem.hessian_diagonal.size() != 0) {
+    // The diagonal-QP path implements the Hessian only in the single-problem reflected (Stable3)
+    // update and in the convergence checks; other PDLP variants would silently ignore it.
+    cuopt_expects(op_problem.hessian_diagonal.size() == static_cast<size_t>(op_problem.n_variables),
+                  error_type_t::ValidationError,
+                  "Hessian diagonal size must match the number of variables");
+    cuopt_expects(!batch_mode_ && !is_legacy_batch_mode && !is_distributed_sub_pdlp &&
+                    settings_.new_bounds.empty(),
+                  error_type_t::ValidationError,
+                  "PDLP for quadratic objectives does not support batch or multi-GPU solves");
+    cuopt_expects(settings_.hyper_params.use_reflected_primal_dual &&
+                    !settings_.hyper_params.use_adaptive_step_size_strategy &&
+                    settings_.hyper_params.never_restart_to_average,
+                  error_type_t::ValidationError,
+                  "PDLP for quadratic objectives requires the Stable3 solver mode");
+    cuopt_expects(!settings_.detect_infeasibility,
+                  error_type_t::ValidationError,
+                  "PDLP for quadratic objectives does not support infeasibility detection");
+  }
   cuopt_expects(!(settings_.first_primal_feasible && settings_.all_primal_feasible),
                 error_type_t::ValidationError,
                 "first_primal_feasible and all_primal_feasible are mutually exclusive");

@@ -705,6 +705,71 @@ HDI f_t finite_or_zero(f_t in)
   return isfinite(in) ? in : f_t(0.0);
 }
 
+// 1/2 * h_i * x_i^2, the per-variable term of 1/2 x^T H x for a diagonal Hessian.
+template <typename f_t>
+struct half_diagonal_quadratic_t {
+  HDI f_t operator()(thrust::tuple<f_t, f_t> h_x) const
+  {
+    const f_t h = thrust::get<0>(h_x);
+    const f_t x = thrust::get<1>(h_x);
+    return f_t(0.5) * h * x * x;
+  }
+};
+
+template <typename f_t>
+struct add_signed_t {
+  f_t sign;
+  HDI f_t operator()(f_t value, f_t term) const { return value + sign * term; }
+};
+
+// gradient + h_i * x_i: adds the diagonal Hessian product to the primal gradient.
+template <typename f_t>
+struct add_diagonal_hessian_product_t {
+  HDI f_t operator()(f_t gradient, f_t h, f_t x) const { return gradient + h * x; }
+};
+
+template <typename i_t, typename f_t>
+void convergence_information_t<i_t, f_t>::add_half_quadratic_objective(
+  const rmm::device_uvector<f_t>& primal_solution, f_t* objective, f_t sign)
+{
+  const auto& hessian_diagonal = problem_ptr->hessian_diagonal;
+  if (hessian_diagonal.size() == 0) { return; }
+  cuopt_expects(!batch_mode_,
+                error_type_t::ValidationError,
+                "Batch PDLP is not supported for quadratic objectives");
+  cuopt_assert(hessian_diagonal.size() == static_cast<size_t>(primal_size_h_),
+               "hessian_diagonal size must be equal to primal_size_h_");
+  cuopt_assert(primal_solution.size() == static_cast<size_t>(primal_size_h_),
+               "primal_solution size must be equal to primal_size_h_");
+  raft::common::nvtx::range fun_scope("add_half_quadratic_objective");
+
+  auto terms = thrust::make_transform_iterator(
+    thrust::make_zip_iterator(hessian_diagonal.data(), primal_solution.data()),
+    half_diagonal_quadratic_t<f_t>{});
+  if (quadratic_term_buffer_.size() < sizeof(f_t)) {
+    quadratic_term_buffer_.resize(sizeof(f_t), stream_view_);
+  }
+  f_t* d_quadratic = static_cast<f_t*>(quadratic_term_buffer_.data());
+
+  size_t temp_bytes = 0;
+  cub::DeviceReduce::Sum(
+    nullptr, temp_bytes, terms, d_quadratic, primal_size_h_, stream_view_.get());
+  if (quadratic_tmp_buffer_.size() < temp_bytes) {
+    quadratic_tmp_buffer_.resize(temp_bytes, stream_view_);
+  }
+  cub::DeviceReduce::Sum(quadratic_tmp_buffer_.data(),
+                         temp_bytes,
+                         terms,
+                         d_quadratic,
+                         primal_size_h_,
+                         stream_view_.get());
+  cub::DeviceTransform::Transform(cuda::std::make_tuple(objective, d_quadratic),
+                                  objective,
+                                  1,
+                                  add_signed_t<f_t>{sign},
+                                  stream_view_.get());
+}
+
 template <typename i_t, typename f_t>
 void convergence_information_t<i_t, f_t>::compute_primal_residual(
   cusparse_view_t<i_t, f_t>& cusparse_view,
@@ -828,6 +893,9 @@ void convergence_information_t<i_t, f_t>::compute_primal_objective(
       primal_size_h_);
   }
 
+  // QP: c^T x + 1/2 x^T H x
+  add_half_quadratic_objective(primal_solution, primal_objective_.data(), f_t(1));
+
   // Apply per-climber objective scaling and offset. objective_offsets_ is always populated
   // (defaults to the scalar problem offset replicated, or user-specified per-climber offsets).
   apply_primal_objective_scaling_and_offset();
@@ -863,7 +931,6 @@ void convergence_information_t<i_t, f_t>::compute_dual_residual(
                "dual_residual_ size must be equal to primal_solution size");
 
   raft::common::nvtx::range fun_scope("compute_dual_residual");
-  // compute objective product (Q*x) if QP
 
   // gradient is recomputed with the dual solution that has been computed since the gradient was
   // last computed
@@ -906,6 +973,20 @@ void convergence_information_t<i_t, f_t>::compute_dual_residual(
     tmp_primal.size(),
     cuda::std::minus<>{},
     stream_view_.get());
+
+  // QP: the primal gradient also has the Hessian term, c - A^T y + H x
+  if (problem_ptr->hessian_diagonal.size() != 0) {
+    cuopt_expects(!batch_mode_,
+                  error_type_t::ValidationError,
+                  "Batch PDLP is not supported for quadratic objectives");
+    cub::DeviceTransform::Transform(
+      cuda::std::make_tuple(
+        tmp_primal.data(), problem_ptr->hessian_diagonal.data(), primal_solution.data()),
+      tmp_primal.data(),
+      tmp_primal.size(),
+      add_diagonal_hessian_product_t<f_t>{},
+      stream_view_.get());
+  }
 
   if (hyper_params_.use_reflected_primal_dual) {
     cuopt_assert(reduced_cost_.size() == dual_slack.size(),
@@ -984,9 +1065,6 @@ void convergence_information_t<i_t, f_t>::compute_dual_objective(
 {
   raft::common::nvtx::range fun_scope("compute_dual_objective");
 
-  // for QP would need to add + problem.objective_constant - 0.5 * objective_product' *
-  // primal_solution
-
   // the value of y term in the objective of the dual problem, see[]
   //  (l^c)^T[y]_+ − (u^c)^T[y]_− in the dual objective
 
@@ -1044,6 +1122,9 @@ void convergence_information_t<i_t, f_t>::compute_dual_objective(
         stream_view_.get());
     }
   }
+
+  // QP: the dual objective has -1/2 x^T H x
+  add_half_quadratic_objective(primal_solution, dual_objective_.data(), f_t(-1));
 
   // Apply per-climber objective scaling and offset.
   apply_dual_objective_scaling_and_offset();

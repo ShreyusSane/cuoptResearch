@@ -17,6 +17,7 @@
 #include <utilities/macros.cuh>
 
 #include <mip_heuristics/mip_constants.hpp>
+#include <pdlp/utilities/diagonal_hessian.hpp>
 #include <pdlp/utils.cuh>
 
 #include <cuts/objective_step.hpp>
@@ -97,6 +98,16 @@ void problem_t<i_t, f_t>::op_problem_cstr_body(const optimization_problem_t<i_t,
   cuopt_func_call(check_problem_representation(false, false));
   cuopt_assert(problem_.get_objective_scaling_factor() > 0,
                "objective_scaling_factor is a magnitude; sense encodes min/max");
+  // Diagonal quadratic objective: keep a per-variable copy of H_ii on device for PDLP. It must be
+  // set before the maximization conversion below, which negates it along with the linear objective.
+  // MIP is excluded: its presolve resizes the variable arrays without knowing about this vector.
+  if (!is_mip && !Q_values.empty()) {
+    std::vector<f_t> h_diag;
+    if (pdlp::extract_hessian_diagonal<i_t, f_t>(
+          Q_offsets, Q_indices, Q_values, n_variables, h_diag)) {
+      hessian_diagonal = cuopt::device_copy(h_diag, handle_ptr->get_stream());
+    }
+  }
   // If maximization problem, convert the problem
   if (maximize) convert_to_maximization_problem(*this);
   if (is_mip) {
@@ -166,7 +177,8 @@ problem_t<i_t, f_t>::problem_t(
     clique_table(nullptr),
     Q_offsets(problem_.get_quadratic_objective_offsets()),
     Q_indices(problem_.get_quadratic_objective_indices()),
-    Q_values(problem_.get_quadratic_objective_values())
+    Q_values(problem_.get_quadratic_objective_values()),
+    hessian_diagonal(0, problem_.get_handle_ptr()->get_stream())
 {
   // LP relaxations may retain integer metadata but do not need MIP workspace.
   if (allocate_mip_workspace && problem_.get_problem_category() != problem_category_t::LP) {
@@ -234,7 +246,8 @@ problem_t<i_t, f_t>::problem_t(const problem_t<i_t, f_t>& problem_)
     related_vars_time_limit(problem_.related_vars_time_limit),
     Q_offsets(problem_.Q_offsets),
     Q_indices(problem_.Q_indices),
-    Q_values(problem_.Q_values)
+    Q_values(problem_.Q_values),
+    hessian_diagonal(problem_.hessian_diagonal, handle_ptr->get_stream())
 {
 }
 
@@ -293,7 +306,8 @@ problem_t<i_t, f_t>::problem_t(const problem_t<i_t, f_t>& problem_,
     related_vars_time_limit(problem_.related_vars_time_limit),
     Q_offsets(problem_.Q_offsets),
     Q_indices(problem_.Q_indices),
-    Q_values(problem_.Q_values)
+    Q_values(problem_.Q_values),
+    hessian_diagonal(problem_.hessian_diagonal, handle_ptr->get_stream())
 {
 }
 
@@ -402,7 +416,11 @@ problem_t<i_t, f_t>::problem_t(const problem_t<i_t, f_t>& problem_, bool no_deep
     related_vars_time_limit(problem_.related_vars_time_limit),
     Q_offsets(problem_.Q_offsets),
     Q_indices(problem_.Q_indices),
-    Q_values(problem_.Q_values)
+    Q_values(problem_.Q_values),
+    hessian_diagonal(
+      (!no_deep_copy)
+        ? rmm::device_uvector<f_t>(problem_.hessian_diagonal, handle_ptr->get_stream())
+        : rmm::device_uvector<f_t>(problem_.hessian_diagonal.size(), handle_ptr->get_stream()))
 {
 }
 

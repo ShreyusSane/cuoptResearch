@@ -18,6 +18,7 @@
 #include <pdlp/restart_strategy/pdlp_restart_strategy.cuh>
 #include <pdlp/step_size_strategy/adaptive_step_size_strategy.hpp>
 #include <pdlp/translate.hpp>
+#include <pdlp/utilities/diagonal_hessian.hpp>
 #include <pdlp/utilities/ping_pong_graph.cuh>
 #include <pdlp/utilities/problem_checking.cuh>
 #include <pdlp/utils.cuh>
@@ -105,6 +106,63 @@ simplex::user_problem_t<i_t, f_t> user_problem_from_transform(
   user_problem.original_col_to_expanded_col = xf.original_col_to_expanded_col;
   user_problem.original_num_rows            = xf.pre_expansion_num_rows;
   return user_problem;
+}
+
+// Switch for the PDLP path for diagonal-Q QPs (prox step in the Stable3 PDHG update). Setting it to
+// false sends every QP back to barrier.
+constexpr bool enable_diagonal_qp_pdlp = true;
+
+/**
+ * @brief Whether a QP can be solved by PDLP's diagonal-Hessian path instead of barrier.
+ *
+ * Eligible: a convex diagonal quadratic objective, no quadratic constraints, and PDLP explicitly
+ * requested in a configuration the path supports. Anything else returns false, and @p reason says
+ * why when PDLP was requested, so the caller can log the barrier fallback.
+ */
+template <typename i_t, typename f_t>
+bool use_diagonal_qp_pdlp(const optimization_problem_t<i_t, f_t>& op_problem,
+                          const pdlp_solver_settings_t<i_t, f_t>& settings,
+                          bool is_batch_mode,
+                          const char*& reason)
+{
+  reason = nullptr;
+  if (!op_problem.has_quadratic_objective()) { return false; }
+  // Concurrent (the default) and the other methods keep using barrier for QPs.
+  if (settings.method != method_t::PDLP) { return false; }
+  if (!enable_diagonal_qp_pdlp) {
+    reason = "PDLP support for quadratic objectives is not enabled yet";
+  } else if (op_problem.has_quadratic_constraints()) {
+    reason = "quadratic constraints are not supported";
+  } else if (is_batch_mode || settings.new_bounds.size() != 0 || settings.fixed_batch_size != 0) {
+    reason = "batch PDLP is not supported";
+  } else if (settings.num_gpus != 1) {
+    reason = "multi-GPU PDLP is not supported";
+  } else if (settings.pdlp_precision != pdlp_precision_t::DefaultPrecision &&
+             settings.pdlp_precision != pdlp_precision_t::DoublePrecision) {
+    reason = "only double precision PDLP is supported";
+  } else if (settings.crossover) {
+    reason = "crossover is not supported";
+  } else if (settings.inside_mip) {
+    reason = "PDLP inside MIP is not supported";
+  } else if (settings.pdlp_solver_mode != pdlp_solver_mode_t::Stable3) {
+    reason = "only the Stable3 PDLP solver mode is supported";
+  } else if (settings.detect_infeasibility) {
+    reason = "infeasibility detection is not supported";
+  } else if (op_problem.get_n_constraints() == 0) {
+    reason = "PDLP needs at least one constraint";
+  } else {
+    std::vector<f_t> h_diag;
+    if (!pdlp::extract_hessian_diagonal<i_t, f_t>(op_problem.get_quadratic_objective_offsets(),
+                                                  op_problem.get_quadratic_objective_indices(),
+                                                  op_problem.get_quadratic_objective_values(),
+                                                  op_problem.get_n_variables(),
+                                                  h_diag)) {
+      reason = "the quadratic objective matrix is not diagonal";
+    } else if (!pdlp::hessian_diagonal_is_convex(h_diag, op_problem.get_sense())) {
+      reason = "the quadratic objective is not convex";
+    }
+  }
+  return reason == nullptr;
 }
 
 }  // namespace
@@ -2260,7 +2318,20 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
   bool use_pdlp_solver_mode,
   bool is_batch_mode)
 {
-  if (op_problem.has_quadratic_objective() || op_problem.has_quadratic_constraints()) {
+  const bool diagonal_qp_pdlp = [&] {
+    if (!op_problem.has_quadratic_objective() && !op_problem.has_quadratic_constraints()) {
+      return false;
+    }
+    const char* reason = nullptr;
+    if (use_diagonal_qp_pdlp(op_problem, settings_const, is_batch_mode, reason)) { return true; }
+    if (reason != nullptr) {
+      CUOPT_LOG_INFO("PDLP was requested for a quadratic problem, falling back to barrier: %s",
+                     reason);
+    }
+    return false;
+  }();
+  if (!diagonal_qp_pdlp &&
+      (op_problem.has_quadratic_objective() || op_problem.has_quadratic_constraints())) {
     return solve_qcqp(op_problem, settings_const, problem_checking);
   }
 
@@ -2343,6 +2414,15 @@ optimization_problem_solution_t<i_t, f_t> solve_lp(
     run_presolve = run_presolve && settings.get_pdlp_warm_start_data().total_pdlp_iterations_ == -1;
     // The barrier cache stores the user's LP. PSLP would reduce a different problem each update.
     if (settings.sequence_solve && settings.method == method_t::Barrier) { run_presolve = false; }
+    // PSLP and Papilo drop the quadratic objective, so the diagonal-QP path solves the user
+    // problem.
+    if (diagonal_qp_pdlp) {
+      if (run_presolve) {
+        CUOPT_LOG_INFO("Skipping presolve: not supported for quadratic objectives");
+      }
+      run_presolve = false;
+      CUOPT_LOG_INFO("Problem has a diagonal quadratic objective. Solving with PDLP.");
+    }
 
     // A user-provided LP initial primal/dual solution lives in the original space. PSLP maps it
     // into the presolved space when both an initial primal and an initial dual solution of the
